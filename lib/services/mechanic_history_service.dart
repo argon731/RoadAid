@@ -470,34 +470,65 @@ class MechanicHistoryService {
     }
   }
 
-  // Get average rating received from customers
+  // Get TOTAL CUMULATIVE stars (average × total reviews)
+  // ⭐ Example: 5.0 rating × 10 reviews = 50 total stars
+  // ⭐ UNLIMITED - Grows infinitely as you get more reviews
   Future<double> getAverageRating() async {
     try {
       final user = _supabase.auth.currentUser;
       if (user == null) return 0.0;
 
+      // Get rating from service_providers table
       final result = await _supabase
-          .from('mechanic_job_history')
-          .select('rating')
-          .eq('mechanic_id', user.id)
-          .not('rating', 'is', null);
+          .from('service_providers')
+          .select('rating, total_reviews')
+          .eq('user_id', user.id)
+          .maybeSingle();
 
-      if (result.isEmpty) return 0.0;
+      if (result == null) {
+        print('⚠️ No service provider record, calculating from mechanic_job_history');
+        
+        // Fallback: SUM all individual ratings from history
+        final historyResult = await _supabase
+            .from('mechanic_job_history')
+            .select('rating')
+            .eq('mechanic_id', user.id)
+            .not('rating', 'is', null);
 
-      double totalRating = 0.0;
-      int count = 0;
+        if (historyResult.isEmpty) return 0.0;
 
-      for (var item in result) {
-        final rating = item['rating'];
-        if (rating != null) {
-          totalRating += (rating is num) ? rating.toDouble() : double.tryParse(rating.toString()) ?? 0.0;
-          count++;
+        // Sum all ratings to get total stars
+        double totalStars = 0.0;
+        for (var item in historyResult) {
+          final rating = item['rating'];
+          if (rating != null) {
+            totalStars += (rating is num) ? rating.toDouble() : double.tryParse(rating.toString()) ?? 0.0;
+          }
         }
+
+        print('⭐ Total stars from history: $totalStars');
+        return totalStars;
       }
 
-      return count > 0 ? totalRating / count : 0.0;
+      final avgRating = result['rating'];
+      final totalReviews = result['total_reviews'] ?? 0;
+      
+      if (avgRating == null || totalReviews == 0) {
+        print('⚠️ No rating data yet');
+        return 0.0;
+      }
+      
+      final rating = avgRating is num ? avgRating.toDouble() : double.tryParse(avgRating.toString()) ?? 0.0;
+      
+      // Calculate TOTAL STARS = average rating × number of reviews
+      // Example: 5.0 × 10 = 50 total stars
+      final totalStars = rating * totalReviews;
+      
+      print('⭐ Total stars: $totalStars (${rating.toStringAsFixed(1)} avg × $totalReviews reviews)');
+      return totalStars;
+      
     } catch (e) {
-      print('❌ Error getting average rating: $e');
+      print('❌ Error getting total stars: $e');
       return 0.0;
     }
   }

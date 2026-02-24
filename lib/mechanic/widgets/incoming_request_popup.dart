@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../theme/roadaid_colors.dart';
+import '../../services/mechanic_penalty_service.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'dart:async';
 
 class IncomingRequestPopup extends StatefulWidget {
@@ -106,7 +108,152 @@ class _IncomingRequestPopupState extends State<IncomingRequestPopup>
     }
   }
 
-  void _handleReject() {
+  void _handleReject() async {
+    if (!_isAnimating) {
+      _countdownTimer?.cancel();
+
+      final mechanicId = Supabase.instance.client.auth.currentUser?.id;
+      if (mechanicId == null) {
+        _performReject();
+        return;
+      }
+
+      final stats = await MechanicPenaltyService.instance.getMechanicDeclineStats(mechanicId);
+      final declineCount = stats?['decline_count'] ?? 0;
+
+      // Only show popup on the 3rd decline (declineCount >= 2)
+      if (declineCount >= 2) {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: Colors.red.shade50,
+            title: Row(
+              children: [
+                Icon(Icons.dangerous, color: Colors.red.shade800, size: 32),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('🚨 FINAL WARNING!',
+                      style: TextStyle(
+                          color: Colors.red.shade900,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 20)),
+                ),
+              ],
+            ),
+            content: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: Colors.red.shade100,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.red.shade400, width: 2),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.block, color: Colors.red.shade900, size: 56),
+                  const SizedBox(height: 12),
+                  Text('YOU WILL BE BANNED!',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.red.shade900)),
+                  const SizedBox(height: 8),
+                  Text('This is your 3rd decline.\nDeciding to decline will result in a 24-hour ban!',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 13, color: Colors.red.shade800)),
+                  const SizedBox(height: 12),
+                  _buildCriticalPenalty(Icons.lock_clock, '24-HOUR BAN'),
+                  _buildCriticalPenalty(Icons.wifi_off, 'Forced OFFLINE immediately'),
+                  _buildCriticalPenalty(Icons.cancel, 'Cannot accept ANY jobs'),
+                  _buildCriticalPenalty(Icons.trending_down, '-1 cumulative star'),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Go Back', style: TextStyle(fontWeight: FontWeight.bold)),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade800),
+                child: const Text('Decline & GET BANNED',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+              ),
+            ],
+          ),
+        );
+
+        if (confirmed == true) {
+          _performReject();
+        } else {
+          _startCountdown(); // resume timer if mechanic backed out
+        }
+        return;
+      }
+
+      // 1st or 2nd decline — no popup, just decline immediately
+      _performReject();
+    }
+  }
+
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 13,
+                color: Colors.orange.shade900,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPenaltyInfo(IconData icon, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        children: [
+          Icon(icon, size: 14, color: Colors.grey[600]),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(fontSize: 11, color: Colors.grey[700]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCriticalPenalty(IconData icon, String text) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: Colors.red.shade900),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 15,
+                color: Colors.red.shade900,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _performReject() {
     if (!_isAnimating) {
       _isAnimating = true;
       HapticFeedback.mediumImpact();

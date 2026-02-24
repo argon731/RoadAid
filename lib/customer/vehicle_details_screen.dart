@@ -9,6 +9,7 @@ import '../services/user_data_service.dart';
 import '../services/auth_service.dart';
 import '../shared/widgets/add_vehicle_dialog.dart';
 import '../services/enhanced_service_request_service.dart';
+import 'select_mechanic_screen.dart';
 
 class VehicleDetailsScreen extends StatefulWidget {
   final String? issueType;
@@ -795,8 +796,84 @@ class _VehicleDetailsScreenState extends State<VehicleDetailsScreen> {
       issueDescription = widget.issueDescription!.trim();
     }
 
-    // Proceed directly to create service request - no more severe issue checks
-    _createServiceRequest(selectedVehicle, serviceLocation, issueDescription);
+    // Better handling for location address with null safety
+    String locationAddress = 'Location unavailable';
+    if (_isUsingCurrentLocation) {
+      final currentAddr = _currentAddress;
+      if (currentAddr.trim().isNotEmpty && currentAddr != 'Getting your location...') {
+        locationAddress = currentAddr.trim();
+      } else {
+        locationAddress = 'Current location: ${serviceLocation.latitude.toStringAsFixed(4)}, ${serviceLocation.longitude.toStringAsFixed(4)}';
+      }
+    } else {
+      final selectedAddr = _selectedAddress;
+      if (selectedAddr.trim().isNotEmpty && selectedAddr != 'No location selected') {
+        locationAddress = selectedAddr.trim();
+      } else {
+        locationAddress = 'Selected location: ${serviceLocation.latitude.toStringAsFixed(4)}, ${serviceLocation.longitude.toStringAsFixed(4)}';
+      }
+    }
+
+    // Ensure all required strings are non-null with robust validation
+    final String safeIssueType = (widget.issueType?.trim().isNotEmpty == true) 
+        ? widget.issueType!.trim() 
+        : 'General Service';
+    
+    // Use the issue description from parameter if available, otherwise use widget's description
+    final String safeIssueDescription = issueDescription.isNotEmpty 
+        ? issueDescription
+        : (widget.issueDescription?.trim().isNotEmpty == true) 
+            ? widget.issueDescription!.trim() 
+            : 'Service request for ${safeIssueType.toLowerCase()}';
+    
+    final String safeIssueTitle = (widget.issueTitle?.trim().isNotEmpty == true) 
+        ? widget.issueTitle!.trim() 
+        : safeIssueType;
+
+    // Navigate to mechanic selection screen
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => SelectMechanicScreen(
+          pickupLatitude: serviceLocation.latitude,
+          pickupLongitude: serviceLocation.longitude,
+          serviceRequestData: {
+            'title': safeIssueTitle,
+            'description': safeIssueDescription,
+            'pickup_address': locationAddress,
+            'vehicle_id': selectedVehicle['id'].toString(),
+            'category_id': null, // You can add category selection if needed
+            'service_type': safeIssueType,
+            'priority': 'normal',
+            'is_emergency': false,
+          },
+          maxDistanceKm: 50.0,
+        ),
+      ),
+    );
+
+    // Handle result from mechanic selection
+    if (result != null && result['success'] == true) {
+      print('✅ Mechanic selected and request created');
+      print('   Request ID: ${result['request_id']}');
+      print('   Mechanic: ${result['mechanic']?['full_name']}');
+
+      // Navigate to waiting screen
+      if (mounted) {
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (context) => MechanicWaitingScreen(
+              serviceRequestId: result['request_id'],
+              issueType: safeIssueType,
+              issueDescription: safeIssueDescription,
+              issueTitle: safeIssueTitle,
+              vehicleId: selectedVehicle['id'].toString(),
+            ),
+          ),
+        );
+      }
+    }
   }
 
   void _createServiceRequest(Map<String, dynamic> selectedVehicle, LatLng serviceLocation, String issueDescription) async {

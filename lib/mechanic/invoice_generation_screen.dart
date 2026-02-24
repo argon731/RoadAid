@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/invoice.dart';
 import '../services/invoice_service.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class InvoiceGenerationScreen extends StatefulWidget {
   final String jobId;
@@ -21,29 +22,122 @@ class _InvoiceGenerationScreenState extends State<InvoiceGenerationScreen> {
   final List<InvoiceItemForm> _items = [];
   final TextEditingController _notesController = TextEditingController();
   bool _isGenerating = false;
-  double _taxRate = 0.08; // 8% tax
+  double _taxRate = 0.0; // No tax
+  
+  // Shop services dropdown
+  List<Map<String, dynamic>> _shopServices = [];
+  bool _isLoadingServices = true;
+  String? _mechanicShopId;
 
   @override
   void initState() {
     super.initState();
-    // Add initial item
-    _addItem();
+    // Load shop services - no initial empty items
+    _loadMechanicShopServices();
   }
-
-  void _addItem() {
+  
+  Future<void> _loadMechanicShopServices() async {
+    try {
+      final supabase = Supabase.instance.client;
+      final userId = supabase.auth.currentUser?.id;
+      
+      if (userId == null) {
+        print('❌ No user ID found');
+        setState(() => _isLoadingServices = false);
+        return;
+      }
+      
+      // Step 1: Get mechanic's shop_id directly from shop_mechanics table
+      // shop_mechanics.mechanic_id references user_profiles(id) directly
+      final shopMechanicResponse = await supabase
+          .from('shop_mechanics')
+          .select('shop_id')
+          .eq('mechanic_id', userId)
+          .eq('is_active', true)
+          .maybeSingle();
+      
+      if (shopMechanicResponse == null) {
+        print('⚠️ Mechanic not assigned to any shop');
+        setState(() => _isLoadingServices = false);
+        return;
+      }
+      
+      _mechanicShopId = shopMechanicResponse['shop_id'] as String?;
+      
+      if (_mechanicShopId == null) {
+        print('❌ No shop_id found for mechanic');
+        setState(() => _isLoadingServices = false);
+        return;
+      }
+      
+      print('✅ Found shop: $_mechanicShopId');
+      
+      // Step 2: Fetch all available services from this shop with prices
+      final servicesResponse = await supabase
+          .from('shop_services')
+          .select('id, service_name, description, base_price, custom_price, category_id')
+          .eq('shop_id', _mechanicShopId!)
+          .eq('is_active', true)
+          .order('service_name');
+      
+      setState(() {
+        _shopServices = List<Map<String, dynamic>>.from(servicesResponse);
+        _isLoadingServices = false;
+      });
+      
+      print('✅ Loaded ${_shopServices.length} shop services');
+      
+      // Show message if no services found
+      if (_shopServices.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No services available in your shop. Please contact shop owner.'),
+            backgroundColor: Colors.orange,
+            duration: Duration(seconds: 4),
+          ),
+        );
+      }
+    } catch (e) {
+      print('❌ Error loading shop services: $e');
+      setState(() => _isLoadingServices = false);
+      
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to load shop services: $e'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    }
+  }
+  
+  void _addServiceFromShop(Map<String, dynamic> service) {
     setState(() {
-      _items.add(InvoiceItemForm());
+      final newItem = InvoiceItemForm();
+      newItem.selectedType = 'labor';
+      newItem.descriptionController.text = service['service_name'] ?? 'Service';
+      newItem.quantityController.text = '1';
+      
+      // Use custom_price if available, otherwise use base_price
+      final price = service['custom_price'] ?? service['base_price'] ?? 0;
+      newItem.unitPriceController.text = price.toString();
+      
+      _items.add(newItem);
     });
+    
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Added: ${service['service_name']}'),
+        backgroundColor: Colors.green,
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   void _removeItem(int index) {
     setState(() {
       _items.removeAt(index);
     });
-  }
-
-  bool get _hasLaborItem {
-    return _items.any((item) => item.selectedType == 'labor');
   }
 
   double get _subtotal {
@@ -55,14 +149,24 @@ class _InvoiceGenerationScreenState extends State<InvoiceGenerationScreen> {
   }
 
   double get _total {
-    return _subtotal + _tax;
+    return _subtotal; // No tax applied
   }
 
   Future<void> _generateInvoice() async {
-    if (_items.isEmpty || _items.any((item) => !item.isValid)) {
+    if (_items.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Please fill all invoice items correctly'),
+          content: Text('Please select at least one service from the dropdown'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    
+    if (_items.any((item) => !item.isValid)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Some services have invalid data'),
           backgroundColor: Colors.red,
         ),
       );
@@ -161,99 +265,254 @@ class _InvoiceGenerationScreenState extends State<InvoiceGenerationScreen> {
                   
                   const SizedBox(height: 20),
                   
-                  // Invoice Items Section
-                  Card(
-                    elevation: 2,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                'Invoice Items',
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.bold,
+                  // Shop Services Dropdown - Add services quickly
+                  if (!_isLoadingServices && _shopServices.isNotEmpty)
+                    Card(
+                      elevation: 2,
+                      color: const Color.fromARGB(255, 255, 245, 245),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: const BorderSide(
+                          color: Color.fromARGB(255, 176, 12, 1),
+                          width: 1,
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.build_circle,
+                                  color: Color.fromARGB(255, 176, 12, 1),
+                                  size: 24,
                                 ),
-                              ),
-                              // Only show Add Item button if no labor item exists
-                              if (!_hasLaborItem)
-                                ElevatedButton.icon(
-                                  onPressed: _addItem,
-                                  icon: const Icon(Icons.add, size: 18),
-                                  label: const Text('Add Item'),
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: const Color.fromARGB(255, 176, 12, 1),
-                                    foregroundColor: Colors.white,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
+                                const SizedBox(width: 8),
+                                const Text(
+                                  'Quick Add Shop Services',
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color.fromARGB(255, 176, 12, 1),
                                   ),
                                 ),
-                            ],
-                          ),
-                          
-                          const SizedBox(height: 16),
-                          
-                          // Labor info message
-                          if (_hasLaborItem)
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              margin: const EdgeInsets.only(bottom: 16),
-                              decoration: BoxDecoration(
-                                color: Colors.blue[50],
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: Colors.blue[200]!),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(Icons.info_outline, color: Colors.blue[700], size: 20),
-                                  const SizedBox(width: 8),
-                                  const Expanded(
-                                    child: Text(
-                                      'Labor service selected. Only one labor item allowed per invoice.',
-                                      style: TextStyle(fontSize: 14),
-                                    ),
-                                  ),
-                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            const Text(
+                              'Select a service to automatically add it to the invoice',
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: Colors.black87,
                               ),
                             ),
-                          
-                          // Invoice Items List
-                          ListView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemCount: _items.length,
-                            itemBuilder: (context, index) {
-                              return _InvoiceItemWidget(
-                                item: _items[index],
-                                index: index,
-                                onRemove: (_items.length > 1 && !_hasLaborItem) ? () => _removeItem(index) : null,
-                                onChanged: () => setState(() {}),
-                                onTypeChanged: (newType) {
-                                  setState(() {
-                                    // If changing to labor, remove all other items
-                                    if (newType == 'labor' && _items.length > 1) {
-                                      final currentItem = _items[index];
-                                      _items.clear();
-                                      _items.add(currentItem);
-                                    }
-                                  });
-                                },
-                              );
-                            },
-                          ),
-                        ],
+                            const SizedBox(height: 12),
+                            DropdownButtonFormField<Map<String, dynamic>>(
+                              decoration: InputDecoration(
+                                labelText: 'Select Service',
+                                hintText: 'Choose a service from your shop',
+                                prefixIcon: const Icon(
+                                  Icons.medical_services,
+                                  color: Color.fromARGB(255, 176, 12, 1),
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  borderSide: const BorderSide(
+                                    color: Color.fromARGB(255, 176, 12, 1),
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  borderSide: const BorderSide(
+                                    color: Color.fromARGB(255, 176, 12, 1),
+                                    width: 2,
+                                  ),
+                                ),
+                                filled: true,
+                                fillColor: Colors.white,
+                              ),
+                              items: _shopServices.map((service) {
+                                // Use custom_price if available, otherwise base_price
+                                final displayPrice = service['custom_price'] ?? service['base_price'] ?? 0;
+                                
+                                return DropdownMenuItem<Map<String, dynamic>>(
+                                  value: service,
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        service['service_name'] ?? 'Unknown Service',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 15,
+                                        ),
+                                      ),
+                                      Text(
+                                        '₱${(displayPrice as num).toStringAsFixed(2)}',
+                                        style: const TextStyle(
+                                          color: Color.fromARGB(255, 176, 12, 1),
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              }).toList(),
+                              onChanged: (service) {
+                                if (service != null) {
+                                  _addServiceFromShop(service);
+                                }
+                              },
+                              hint: const Text('Tap to select a service'),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
+                  
+                  if (_isLoadingServices)
+                    Card(
+                      elevation: 2,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Color.fromARGB(255, 176, 12, 1),
+                              ),
+                            ),
+                            SizedBox(width: 12),
+                            Text('Loading shop services...'),
+                          ],
+                        ),
+                      ),
+                    ),
+                  
+                  const SizedBox(height: 20),
+                  
+                  // Selected Services Section
+                  if (_items.isNotEmpty)
+                    Card(
+                      elevation: 2,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Selected Services',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            
+                            // Selected Services List (Read-only, just show with delete option)
+                            ListView.builder(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: _items.length,
+                              itemBuilder: (context, index) {
+                                final item = _items[index];
+                                return Card(
+                                  margin: const EdgeInsets.only(bottom: 12),
+                                  color: Colors.grey[50],
+                                  child: ListTile(
+                                    leading: const Icon(
+                                      Icons.check_circle,
+                                      color: Color.fromARGB(255, 176, 12, 1),
+                                    ),
+                                    title: Text(
+                                      item.descriptionController.text,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      'Quantity: ${item.quantityController.text}',
+                                      style: const TextStyle(fontSize: 13),
+                                    ),
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '₱${item.total.toStringAsFixed(2)}',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            color: Color.fromARGB(255, 176, 12, 1),
+                                            fontSize: 16,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        IconButton(
+                                          onPressed: () => _removeItem(index),
+                                          icon: const Icon(Icons.delete, color: Colors.red),
+                                          iconSize: 20,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  
+                  // Empty state message when no services selected
+                  if (_items.isEmpty && !_isLoadingServices)
+                    Card(
+                      elevation: 2,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          children: [
+                            Icon(
+                              Icons.info_outline,
+                              size: 48,
+                              color: Colors.grey[400],
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              'No services selected yet',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.grey[700],
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Use the dropdown above to select shop services',
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: Colors.grey[600],
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   
                   const SizedBox(height: 20),
                   
@@ -319,7 +578,6 @@ class _InvoiceGenerationScreenState extends State<InvoiceGenerationScreen> {
                           ),
                           const SizedBox(height: 16),
                           _SummaryRow('Subtotal:', '₱${_subtotal.toStringAsFixed(2)}'),
-                          _SummaryRow('Tax (${(_taxRate * 100).toStringAsFixed(0)}%):', '₱${_tax.toStringAsFixed(2)}'),
                           const Divider(),
                           _SummaryRow(
                             'Total:',
@@ -439,208 +697,6 @@ class _JobInfoCard extends StatelessWidget {
                 ),
               ],
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _InvoiceItemWidget extends StatelessWidget {
-  final InvoiceItemForm item;
-  final int index;
-  final VoidCallback? onRemove;
-  final VoidCallback onChanged;
-  final Function(String)? onTypeChanged;
-
-  const _InvoiceItemWidget({
-    required this.item,
-    required this.index,
-    this.onRemove,
-    required this.onChanged,
-    this.onTypeChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'Item ${index + 1}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                if (onRemove != null)
-                  IconButton(
-                    onPressed: onRemove,
-                    icon: const Icon(Icons.delete, color: Colors.red),
-                    iconSize: 20,
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            
-            // Type Dropdown
-            DropdownButtonFormField<String>(
-              value: item.selectedType,
-              decoration: InputDecoration(
-                labelText: 'Type',
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              items: const [
-                DropdownMenuItem(value: 'labor', child: Text('Labor')),
-                DropdownMenuItem(value: 'parts', child: Text('Parts')),
-                DropdownMenuItem(value: 'other', child: Text('Other')),
-              ],
-              onChanged: (value) {
-                if (value != null) {
-                  // Notify parent about type change
-                  onTypeChanged?.call(value);
-                  
-                  item.selectedType = value;
-                  // Auto-set quantity to 1 and description for labor
-                  if (value == 'labor') {
-                    item.quantityController.text = '1';
-                    item.descriptionController.text = 'Labor Service';
-                  }
-                  onChanged();
-                }
-              },
-            ),
-            
-            const SizedBox(height: 8),
-            
-            // For Labor: Only show Price (no description, no quantity display)
-            // For Parts/Other: Show Description, Quantity and Unit Price
-            if (item.selectedType == 'labor') ...[
-              // Labor - only price field, very simple
-              TextField(
-                controller: item.unitPriceController,
-                decoration: InputDecoration(
-                  labelText: 'Labor Price (\$)',
-                  hintText: 'Enter total labor cost',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  prefixIcon: const Icon(Icons.attach_money, color: Colors.red),
-                ),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}')),
-                ],
-                onChanged: (_) {
-                  // Auto-set quantity to 1 for labor
-                  item.quantityController.text = '1';
-                  // Auto-set description for labor
-                  item.descriptionController.text = 'Labor Service';
-                  onChanged();
-                },
-              ),
-              const SizedBox(height: 8),
-              // Total display for labor
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.red[50],
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.red[300]!),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'Total Labor Cost:',
-                      style: TextStyle(fontWeight: FontWeight.w500),
-                    ),
-                    Text(
-                      '₱${item.total.toStringAsFixed(2)}',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold, 
-                        color: Colors.red,
-                        fontSize: 16,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ] else ...[
-              // Parts/Other - show description field
-              TextField(
-                controller: item.descriptionController,
-                decoration: InputDecoration(
-                  labelText: 'Description',
-                  hintText: 'Item description',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-                onChanged: (_) => onChanged(),
-              ),
-              const SizedBox(height: 8),
-              // Parts/Other - show quantity and unit price
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: item.quantityController,
-                      decoration: InputDecoration(
-                        labelText: 'Qty',
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                      onChanged: (_) => onChanged(),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: item.unitPriceController,
-                      decoration: InputDecoration(
-                        labelText: 'Unit Price (\$)',
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                      inputFormatters: [
-                        FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}')),
-                      ],
-                      onChanged: (_) => onChanged(),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    width: 80,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.grey[100],
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.grey[300]!),
-                    ),
-                    child: Text(
-                      '₱${item.total.toStringAsFixed(2)}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                ],
-              ),
-            ],
           ],
         ),
       ),

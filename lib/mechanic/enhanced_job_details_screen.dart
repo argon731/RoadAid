@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/mechanic_service.dart';
 import 'qr_completion_scanner.dart';
-import 'enhanced_invoice_generation_screen.dart';
+import 'invoice_generation_screen.dart';
 
 class EnhancedJobDetailsScreen extends StatefulWidget {
   final String jobId;
@@ -235,7 +235,7 @@ class _EnhancedJobDetailsScreenState extends State<EnhancedJobDetailsScreen> {
 
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (context) => EnhancedInvoiceGenerationScreen(
+        builder: (context) => InvoiceGenerationScreen(
           jobId: widget.jobId,
           jobDetails: _jobDetails!,
         ),

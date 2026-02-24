@@ -13,7 +13,7 @@ import '../../services/supabase_service.dart';
 import '../../services/auth_service.dart';
 import '../../shared/services/google_maps_service.dart';
 import '../../services/maps_service.dart';
-import '../enhanced_invoice_generation_screen.dart';
+import '../invoice_generation_screen.dart';
 import '../mechanic_qr_scanner_page.dart';
 import '../../widgets/history_bottom_sheet.dart';
 
@@ -254,11 +254,11 @@ class _MechanicJobTrackingBottomSheetState extends State<MechanicJobTrackingBott
       print('📋 Navigating to invoice generation for service: ${widget.serviceRequestId}');
       print('👤 Customer info: ${serviceRequest['customer']}');
 
-      // Navigate to enhanced invoice generation screen
+      // Navigate to invoice generation screen with dropdown
       if (mounted) {
         final result = await Navigator.of(context).push(
           MaterialPageRoute(
-            builder: (context) => EnhancedInvoiceGenerationScreen(
+            builder: (context) => InvoiceGenerationScreen(
               jobId: widget.serviceRequestId,
               jobDetails: serviceRequest,
             ),

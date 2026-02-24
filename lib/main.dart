@@ -305,6 +305,9 @@ class _RoadAidHomePageState extends State<RoadAidHomePage>
   // Customer service status monitoring
   StreamSubscription? _serviceRequestSubscription;
   
+  // Track shown invoices to prevent duplicate popups
+  final Set<String> _shownInvoiceIds = {};
+  
   // Dynamic pages based on service status
   List<Widget> get _pages => [
     RoadAidBody(hasActiveService: _hasActiveServiceInProgress(), currentTabIndex: _currentIndex),
@@ -454,91 +457,78 @@ class _RoadAidHomePageState extends State<RoadAidHomePage>
         print('⚠️ Active service query (filtered) failed: $e');
       }
 
-      // Fallback: get the most recent request for this user if none matched active statuses
+      // If no active service found, don't show bottom sheet
       if (response == null) {
-        try {
-          response = await SupabaseService.client
-              .from('service_requests')
-              .select('*')
-              .eq('customer_id', userId)
-              .order('updated_at', ascending: false)
-              .limit(1)
+        print('✅ No active service found - bottom sheet will not show');
+        return;
+      }
+
+      final r = Map<String, dynamic>.from(response);
+      // Build the data map expected by the sheet
+      final String? title = (r['title'] as String?) ?? (r['issue_title'] as String?);
+      final String? providerId = r['provider_id'] as String?;
+      final String? assignedMechanicId = r['assigned_mechanic_id'] as String?;
+      final String status = (r['status']?.toString() ?? '').toLowerCase();
+      final dynamic finalPrice = r['final_price'];
+      final String amountStr = finalPrice is num
+          ? '₱${finalPrice.toStringAsFixed(2)}'
+          : (finalPrice is String && double.tryParse(finalPrice) != null
+              ? '₱${double.parse(finalPrice).toStringAsFixed(2)}'
+              : '₱0.00');
+
+      // Fetch mechanic phone number
+      String mechanicPhone = '';
+      try {
+        if (assignedMechanicId != null) {
+          // Try to get assigned mechanic phone
+          final mechProfile = await SupabaseService.client
+              .from('user_profiles')
+              .select('phone_number')
+              .eq('id', assignedMechanicId)
               .maybeSingle();
-        } catch (e) {
-          print('⚠️ Fallback latest service query failed: $e');
+          mechanicPhone = mechProfile?['phone_number'] ?? '';
+        } else if (providerId != null) {
+          // Fallback: get provider phone
+          final providerData = await SupabaseService.client
+              .from('service_providers')
+              .select('''
+                user_profiles!service_providers_user_id_fkey (
+                  phone_number
+                )
+              ''')
+              .eq('id', providerId)
+              .maybeSingle();
+          mechanicPhone = providerData?['user_profiles']?['phone_number'] ?? '';
         }
+      } catch (e) {
+        print('⚠️ Error fetching mechanic phone: $e');
       }
 
-      if (response != null) {
-        final r = Map<String, dynamic>.from(response);
-        // Build the data map expected by the sheet
-        final String? title = (r['title'] as String?) ?? (r['issue_title'] as String?);
-        final String? providerId = r['provider_id'] as String?;
-        final String? assignedMechanicId = r['assigned_mechanic_id'] as String?;
-        final String status = (r['status']?.toString() ?? '').toLowerCase();
-        final dynamic finalPrice = r['final_price'];
-        final String amountStr = finalPrice is num
-            ? '₱${finalPrice.toStringAsFixed(2)}'
-            : (finalPrice is String && double.tryParse(finalPrice) != null
-                ? '₱${double.parse(finalPrice).toStringAsFixed(2)}'
-                : '₱0.00');
-
-        // Fetch mechanic phone number
-        String mechanicPhone = '';
-        try {
-          if (assignedMechanicId != null) {
-            // Try to get assigned mechanic phone
-            final mechProfile = await SupabaseService.client
-                .from('user_profiles')
-                .select('phone_number')
-                .eq('id', assignedMechanicId)
-                .maybeSingle();
-            mechanicPhone = mechProfile?['phone_number'] ?? '';
-          } else if (providerId != null) {
-            // Fallback: get provider phone
-            final providerData = await SupabaseService.client
-                .from('service_providers')
-                .select('''
-                  user_profiles!service_providers_user_id_fkey (
-                    phone_number
-                  )
-                ''')
-                .eq('id', providerId)
-                .maybeSingle();
-            mechanicPhone = providerData?['user_profiles']?['phone_number'] ?? '';
-          }
-        } catch (e) {
-          print('⚠️ Error fetching mechanic phone: $e');
-        }
-
-        if (mounted) {
-          setState(() {
-            _hasActiveService = true;
-            _activeServiceData = {
-              'requestId': r['id'] as String?,
-              'providerId': providerId,
-              'issueTitle': title ?? 'Service Request',
-              'vehicleBrand': null,
-              'vehicleModel': null,
-              'vehicleYear': null,
-              'paymentMethod': r['payment_method'] ?? 'GCash',
-              'amount': amountStr,
-              'isActualPayment': ((r['payment_status']?.toString().toLowerCase()) == 'completed'),
-              'serviceStatus': status.isNotEmpty ? status : 'in_progress',
-              'mechanicPhone': mechanicPhone,
-            };
-          });
-        }
-
-        // Smoothly reveal the bottom sheet
-        if (mounted && !_bottomSheetController.isCompleted) {
-          _bottomSheetController.forward();
-        }
-
-        print('🧭 Active service loaded for bottom sheet: ${response['id']} ($status)');
-      } else {
-        print('ℹ️ No active service found for current user.');
+      if (mounted) {
+        setState(() {
+          _hasActiveService = true;
+          _activeServiceData = {
+            'requestId': r['id'] as String?,
+            'providerId': providerId,
+            'issueTitle': title ?? 'Service Request',
+            'vehicleBrand': null,
+            'vehicleModel': null,
+            'vehicleYear': null,
+            'paymentMethod': r['payment_method'] ?? 'GCash',
+            'amount': amountStr,
+            'isActualPayment': ((r['payment_status']?.toString().toLowerCase()) == 'completed'),
+            'serviceStatus': status.isNotEmpty ? status : 'in_progress',
+            'mechanicPhone': mechanicPhone,
+          };
+        });
       }
+
+      // Smoothly reveal the bottom sheet
+      if (mounted && !_bottomSheetController.isCompleted) {
+        _bottomSheetController.forward();
+      }
+
+      print('🧭 Active service loaded for bottom sheet: ${r['id']} ($status)');
     } catch (e) {
       print('❌ Error auto-loading active service: $e');
     }
@@ -558,13 +548,21 @@ class _RoadAidHomePageState extends State<RoadAidHomePage>
           .stream(primaryKey: ['id'])
           .eq('customer_id', userId)
           .listen((data) {
-            if (data.isNotEmpty) {
-              final latestInvoice = data.last;
-              final invoiceStatus = latestInvoice['status']?.toString().toLowerCase();
+            if (data.isEmpty) return;
+            
+            for (final invoice in data) {
+              final invoiceId = invoice['id'] as String;
+              final invoiceStatus = invoice['status']?.toString().toLowerCase();
               
-              // Only show popup for newly sent invoices
-              if (invoiceStatus == 'sent') {
-                _showInvoicePopup(latestInvoice);
+              // Only show popup for newly sent invoices that haven't been shown yet
+              if (invoiceStatus == 'sent' && !_shownInvoiceIds.contains(invoiceId)) {
+                _shownInvoiceIds.add(invoiceId); // Mark as shown
+                _showInvoicePopup(invoice);
+                print('🧾 Showing invoice popup for: $invoiceId');
+              } else if (invoiceStatus != 'sent' && _shownInvoiceIds.contains(invoiceId)) {
+                // Remove from tracking once invoice is no longer 'sent' (accepted/paid/cancelled)
+                _shownInvoiceIds.remove(invoiceId);
+                print('🧾 Invoice $invoiceId status changed to $invoiceStatus, removed from tracking');
               }
             }
           });
@@ -1788,60 +1786,48 @@ class _RoadAidHomePageState extends State<RoadAidHomePage>
                 ),
                 ElevatedButton(
                   onPressed: () async {
-                    Navigator.pop(context); // Close dialog
-                    
-                    // Show loading overlay
-                    showDialog(
-                      context: context,
-                      barrierDismissible: false,
-                      builder: (context) => const AlertDialog(
-                        content: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            CircularProgressIndicator(),
-                            SizedBox(height: 16),
-                            Text('Cancelling service...'),
-                          ],
-                        ),
-                      ),
-                    );
+                    Navigator.pop(context); // Close dialog first
                     
                     try {
-                      // Cancel the service request
+                      // Cancel the service request directly
                       final requestId = _activeServiceData?['requestId'];
                       if (requestId != null) {
-                        await UserDataService.cancelServiceRequest(requestId);
-                        
-                        // Close loading dialog
-                        Navigator.pop(context);
-                        
-                        // Close the service and show success
-                        _closeService();
-                        
+                        // NO loading dialog - just do it fast
+                        await UserDataService.cancelServiceRequest(requestId).timeout(
+                          const Duration(seconds: 5),
+                          onTimeout: () {
+                            throw Exception('Cancel request timed out');
+                          },
+                        );
+                      }
+                      
+                      // Close the service and show success
+                      _closeService();
+                      
+                      if (mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
                             content: Text('Service cancelled successfully'),
                             backgroundColor: Colors.green,
+                            duration: Duration(seconds: 2),
                           ),
                         );
-                      } else {
-                        // Close loading dialog
-                        Navigator.pop(context);
-                        
-                        // Just close the service if no request ID
-                        _closeService();
                       }
                     } catch (e) {
-                      // Close loading dialog
-                      Navigator.pop(context);
+                      print('❌ Cancel error: $e');
                       
-                      // Show error message
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Error cancelling service: ${e.toString()}'),
-                          backgroundColor: Colors.red,
-                        ),
-                      );
+                      // Still close the service even if cancel fails
+                      _closeService();
+                      
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('Service closed (cancel may have failed: $e)'),
+                            backgroundColor: Colors.orange,
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
+                      }
                     }
                   },
                   style: ElevatedButton.styleFrom(

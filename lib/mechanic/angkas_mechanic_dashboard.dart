@@ -7,6 +7,7 @@ import '../services/auth_service.dart';
 import '../services/mechanic_service.dart';
 import '../services/mechanic_history_service.dart';
 import '../services/mechanic_request_service.dart';
+import '../services/mechanic_penalty_service.dart';
 import 'angkas_assigned_jobs_screen.dart';
 import 'angkas_job_history_screen.dart';
 import 'angkas_mechanic_profile_screen.dart';
@@ -209,23 +210,86 @@ class _AngkasMechanicDashboardState extends State<AngkasMechanicDashboard>
   Future<void> _initializeMechanicAvailability() async {
     try {
       print('🔧 Initializing mechanic availability status...');
+      
+      // ✅ FIRST: Load actual status from database BEFORE ensuring record
+      print('📥 Step 1: Loading current status from database...');
+      final isCurrentlyOnline = await _getMechanicOnlineStatus();
+      print('📊 Current status in database: ${isCurrentlyOnline ? "🟢 ONLINE" : "⚫ OFFLINE"}');
+      
+      // Then ensure record exists (creates with default if needed)
       final success = await MechanicService.instance.ensureMechanicAvailabilityStatus();
       if (success) {
         print('✅ Mechanic availability status initialized');
       } else {
-        print('❌ Failed to initialize mechanic availability status');
+        print('⚠️ Failed to initialize mechanic availability status (but continuing with loaded status)');
+      }
+      
+      // Update UI with loaded status
+      if (mounted) {
+        setState(() {
+          _isOnline = isCurrentlyOnline;
+          // Update home screen with loaded status
+          _screens[0] = _AngkasHomeScreen(
+            onToggleOnline: _toggleOnlineStatus,
+            isOnline: _isOnline,
+            pulseAnimation: _pulseAnimation,
+            hasActiveJob: _hasActiveJob,
+            activeJobData: _activeJobData,
+            activeServiceRequestId: _activeServiceRequestId,
+          );
+        });
+        print('✅ UI updated with status: ${_isOnline ? "🟢 ONLINE" : "⚫ OFFLINE"}');
+        
+        // If online, start listening for requests
+        if (_isOnline) {
+          print('🎧 Mechanic is online, starting request listener...');
+          await _startRequestListening();
+        } else {
+          print('💤 Mechanic is offline, not starting listener');
+        }
       }
     } catch (e) {
       print('❌ Error initializing mechanic availability: $e');
+      print('Stack trace: ${StackTrace.current}');
     }
   }
 
   Future<bool> _getMechanicOnlineStatus() async {
     try {
       final user = AuthService.instance.currentUser;
-      if (user == null) return false;
-      return false;
+      if (user == null) {
+        print('⚠️ No current user, returning offline');
+        return false;
+      }
+      
+      print('🔍 Checking online status for mechanic: ${user.id}');
+      
+      // ✅ READ ACTUAL STATUS FROM DATABASE
+      final response = await Supabase.instance.client
+          .from('mechanic_availability_status')
+          .select('current_status, is_accepting_requests')
+          .eq('mechanic_id', user.id)
+          .maybeSingle();
+      
+      print('📦 Database response: $response');
+      
+      if (response == null) {
+        print('⚠️ No status record found, returning offline');
+        return false;
+      }
+      
+      final currentStatus = response['current_status'] as String?;
+      final isAccepting = response['is_accepting_requests'] as bool?;
+      
+      print('📋 Status: $currentStatus, Accepting: $isAccepting');
+      
+      // Online if status is 'available' AND accepting requests
+      final isOnline = currentStatus == 'available' && isAccepting == true;
+      print('✅ Computed isOnline: $isOnline');
+      
+      return isOnline;
     } catch (e) {
+      print('❌ Error getting mechanic online status: $e');
       return false;
     }
   }
@@ -946,7 +1010,88 @@ class _AngkasMechanicDashboardState extends State<AngkasMechanicDashboard>
   }
 
   Future<void> _rejectRequest(Map<String, dynamic> requestData) async {
-    Navigator.of(context).pop();
+    // ── WARN ONLY ON 3RD DECLINE ────────────────────────────────────
+    try {
+      final mechanicId = Supabase.instance.client.auth.currentUser?.id;
+      if (mechanicId != null) {
+        final stats = await MechanicPenaltyService.instance.getMechanicDeclineStats(mechanicId);
+        final declineCount = stats?['decline_count'] ?? 0;
+
+        if (declineCount >= 2) {
+          // 3rd decline — show EXTREME RED warning before proceeding
+          final confirmed = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (ctx) => AlertDialog(
+              backgroundColor: Colors.red.shade50,
+              title: Row(
+                children: [
+                  Icon(Icons.dangerous, color: Colors.red.shade800, size: 32),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text('🚨 FINAL WARNING!',
+                        style: TextStyle(
+                            color: Colors.red.shade900,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 20)),
+                  ),
+                ],
+              ),
+              content: Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade100,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.red.shade400, width: 2),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.block, color: Colors.red.shade900, size: 56),
+                    const SizedBox(height: 12),
+                    Text('YOU WILL BE BANNED!',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.red.shade900)),
+                    const SizedBox(height: 8),
+                    Text('This is your 3rd decline.\nDeciding to decline will result in a 24-hour ban!',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 13, color: Colors.red.shade800)),
+                    const SizedBox(height: 12),
+                    _declineWarningRow(Icons.lock_clock, '24-HOUR BAN', Colors.red.shade900),
+                    _declineWarningRow(Icons.wifi_off, 'Forced OFFLINE immediately', Colors.red.shade900),
+                    _declineWarningRow(Icons.cancel, 'Cannot accept any jobs', Colors.red.shade900),
+                    _declineWarningRow(Icons.trending_down, '-1 cumulative star', Colors.red.shade900),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Go Back', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade800),
+                  child: const Text('Decline & GET BANNED',
+                      style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+                ),
+              ],
+            ),
+          );
+
+          // Mechanic backed out — keep the request popup open
+          if (confirmed != true) return;
+        }
+      }
+    } catch (e) {
+      print('⚠️ Error showing decline warning: $e');
+    }
+    // ── END WARNING ─────────────────────────────────────────────────
+
+    Navigator.of(context).pop(); // now close the request popup
 
     try {
       final success = await MechanicRequestService.instance.rejectRequest(
@@ -955,7 +1100,7 @@ class _AngkasMechanicDashboardState extends State<AngkasMechanicDashboard>
         isLocationBased: requestData['is_location_based'] ?? false,
       );
 
-      if (success) {
+      if (success && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: const Row(
@@ -971,10 +1116,182 @@ class _AngkasMechanicDashboardState extends State<AngkasMechanicDashboard>
             margin: const EdgeInsets.all(16),
           ),
         );
+
+        // 🚫 Check if mechanic is now BANNED after this decline
+        final user = AuthService.instance.currentUser;
+        if (user != null) {
+          try {
+            final banStatus = await MechanicPenaltyService.instance.isMechanicBanned(user.id);
+            final isBanned = banStatus['is_banned'] ?? false;
+
+            if (isBanned && mounted) {
+              // Force go OFFLINE immediately
+              setState(() {
+                _isOnline = false;
+                _screens[0] = _AngkasHomeScreen(
+                  onToggleOnline: _toggleOnlineStatus,
+                  isOnline: false,
+                  pulseAnimation: _pulseAnimation,
+                  hasActiveJob: _hasActiveJob,
+                  activeJobData: _activeJobData,
+                  activeServiceRequestId: _activeServiceRequestId,
+                );
+              });
+              await MechanicRequestService.instance.updateAvailabilityStatus(
+                status: 'offline',
+                isAcceptingRequests: false,
+              );
+              MechanicRequestService.instance.stopListening();
+
+              print('🚫 Mechanic banned after 3rd decline - going offline');
+
+              HapticFeedback.heavyImpact();
+
+              final banUntil = banStatus['ban_until'];
+              String banMessage = '🚫 You have been BANNED for 24 hours.\n\n'
+                  'Reason: Exceeded maximum decline limit (3 declines)\n\n';
+
+              if (banUntil != null) {
+                try {
+                  final banDate = DateTime.parse(banUntil);
+                  final now = DateTime.now();
+                  if (banDate.isAfter(now)) {
+                    final remainingHours = banDate.difference(now).inHours;
+                    final remainingMinutes = banDate.difference(now).inMinutes % 60;
+                    banMessage += '⏰ Ban expires in: $remainingHours hours and $remainingMinutes minutes\n\n';
+                  }
+                } catch (e) {
+                  print('❌ Error parsing ban date: $e');
+                }
+              }
+
+              banMessage += '❌ You CANNOT go online or accept any jobs until your ban expires.';
+
+              // Show PROMINENT RED BAN DIALOG
+              await showDialog(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => WillPopScope(
+                  onWillPop: () async => false,
+                  child: AlertDialog(
+                    backgroundColor: Colors.red.shade50,
+                    title: Row(
+                      children: [
+                        Icon(Icons.gavel, color: Colors.red.shade800, size: 40),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            '🚫 ACCOUNT BANNED',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 20,
+                              color: Colors.red.shade800,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    content: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade100,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.red.shade400, width: 2),
+                            ),
+                            child: Column(
+                              children: [
+                                Icon(Icons.block, color: Colors.red.shade900, size: 56),
+                                const SizedBox(height: 12),
+                                Text(
+                                  'YOU ARE NOW BANNED!',
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.red.shade900,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  banMessage,
+                                  style: const TextStyle(fontSize: 14, height: 1.5),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.orange.shade300),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.info_outline, color: Colors.orange.shade700),
+                                const SizedBox(width: 8),
+                                const Expanded(
+                                  child: Text(
+                                    'After ban expires, restart the app to go online again.',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    actions: [
+                      ElevatedButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          HapticFeedback.lightImpact();
+                        },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red.shade800,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 12),
+                        ),
+                        child: const Text(
+                          'I Understand',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+          } catch (e) {
+            print('⚠️ Error checking ban status after decline: $e');
+          }
+        }
       }
     } catch (e) {
       print('❌ Error rejecting job: $e');
     }
+  }
+
+  Widget _declineWarningRow(IconData icon, String text, Color color) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(text,
+                style: TextStyle(fontSize: 13, color: color, fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showSuccessSnackBar(String message) {
@@ -1032,10 +1349,165 @@ class _AngkasMechanicDashboardState extends State<AngkasMechanicDashboard>
   }
 
   Future<void> _toggleOnlineStatus() async {
+    // Ban check is now done inside _setOnlineStatus()
     await _setOnlineStatus(!_isOnline);
   }
 
   Future<void> _setOnlineStatus(bool online) async {
+    // 🚫 CRITICAL: Check if mechanic is banned BEFORE allowing to go online
+    if (online) {
+      final user = AuthService.instance.currentUser;
+      if (user != null) {
+        try {
+          print('🔍 Checking ban status for mechanic: ${user.id}');
+          final banStatus = await MechanicPenaltyService.instance.isMechanicBanned(user.id);
+          final isBanned = banStatus['is_banned'] ?? false;
+          
+          print('📊 Ban status result: $banStatus');
+          print('🚫 Is banned: $isBanned');
+          
+          if (isBanned) {
+            // ⚠️ MECHANIC IS BANNED - SHOW STRONG WARNING
+            HapticFeedback.heavyImpact(); // Strong vibration
+            
+            final banUntil = banStatus['ban_until'];
+            final banReason = banStatus['ban_reason'] ?? 'Exceeded decline limit (3+ declines)';
+            
+            String message = '🚫 You are currently BANNED from accepting requests.\n\n'
+                            'Reason: $banReason\n\n';
+            
+            if (banUntil != null) {
+              try {
+                final banDate = DateTime.parse(banUntil);
+                final now = DateTime.now();
+                if (banDate.isAfter(now)) {
+                  final remainingHours = banDate.difference(now).inHours;
+                  final remainingMinutes = banDate.difference(now).inMinutes % 60;
+                  message += '⏰ Ban expires in: $remainingHours hours and $remainingMinutes minutes\n\n';
+                  print('⏰ Ban time remaining: $remainingHours hours $remainingMinutes minutes');
+                } else {
+                  message += '✅ Ban has expired - please restart the app\n\n';
+                  print('✅ Ban expired but not yet cleared from database');
+                }
+              } catch (e) {
+                print('❌ Error parsing ban date: $e');
+              }
+            }
+            
+            message += '❌ You CANNOT go online until your ban expires.\n\n'
+                      '💡 Tip: Avoid declining requests to prevent future bans.';
+            
+            print('🚨 SHOWING BAN DIALOG TO USER');
+            
+            // Show prominent dialog with ban info
+            if (mounted) {
+              await showDialog(
+                context: context,
+                barrierDismissible: false, // Force user to acknowledge
+                builder: (context) => WillPopScope(
+                  onWillPop: () async => false, // Prevent back button
+                  child: AlertDialog(
+                    backgroundColor: Colors.red.shade50,
+                    title: Row(
+                      children: [
+                        Icon(Icons.block, color: Colors.red.shade700, size: 36),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Text(
+                            '🚫 ACCOUNT BANNED',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 20,
+                              color: Colors.red,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    content: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.red.shade300, width: 2),
+                            ),
+                            child: Text(
+                              message,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                height: 1.5,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.orange.shade300),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.info_outline, color: Colors.orange.shade700, size: 24),
+                                const SizedBox(width: 12),
+                                const Expanded(
+                                  child: Text(
+                                    'After ban expires, restart the app to go online again.',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    actions: [
+                      ElevatedButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          HapticFeedback.lightImpact();
+                        },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red.shade700,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                        ),
+                        child: const Text(
+                          'I Understand',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+            
+            print('✅ Ban dialog dismissed by user');
+            return; // BLOCK - Don't proceed with going online
+          }
+          
+          print('✅ No ban detected - proceeding with going online');
+        } catch (e) {
+          print('❌ Error checking ban status in _setOnlineStatus: $e');
+          // Continue if check fails - don't block legitimate mechanics
+        }
+      }
+    }
+    
     try {
       if (online) {
         await _startRequestListening();
@@ -1577,8 +2049,10 @@ class _AngkasHomeScreenState extends State<_AngkasHomeScreen>
             ),
           ),
           _AngkasStatCard(
-            title: 'Today\'s Earnings',
-            value: '₱${(_stats['earningsToday'] ?? 0.0).toStringAsFixed(0)}',
+            title: 'Total Earnings',
+            // Shows total earnings from ALL paid invoices (all time, not just today)
+            // More meaningful than "Today's Earnings" which is often ₱0
+            value: '₱${(_stats['totalEarnings'] ?? 0.0).toStringAsFixed(0)}',
             icon: Icons.account_balance_wallet_rounded,
             color: const Color(0xFFEF5350),
             gradient: const LinearGradient(
@@ -1595,8 +2069,11 @@ class _AngkasHomeScreenState extends State<_AngkasHomeScreen>
             ),
           ),
           _AngkasStatCard(
-            title: 'Rating',
-            value: '${(_stats['averageRating'] ?? 0.0).toStringAsFixed(1)}⭐',
+            title: 'Total Stars',
+            // ⭐ Shows CUMULATIVE STARS (not average)
+            // Example: 5.0 rating × 10 reviews = 50 stars
+            // UNLIMITED - grows infinitely with more reviews
+            value: '${(_stats['averageRating'] ?? 0.0).toInt()}⭐',
             icon: Icons.star_rounded,
             color: const Color(0xFFF57C00),
             gradient: const LinearGradient(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'location_based_request_service.dart';
+import 'mechanic_penalty_service.dart';
 
 class MechanicRequestService {
   static final MechanicRequestService _instance = MechanicRequestService._internal();
@@ -902,6 +903,56 @@ class MechanicRequestService {
       // Clean up notification tracking for all request types
       _notifiedRequestIds.remove(requestId);
       _currentPendingRequestId = null;
+
+      // ⚠️ STEP 1: Check if this request is already ASSIGNED to this mechanic
+      final mechanicId = _supabase.auth.currentUser?.id;
+      if (mechanicId != null) {
+        try {
+          // Get current service request details
+          final requestData = await _supabase
+              .from('service_requests')
+              .select('status, assigned_mechanic_id')
+              .eq('id', requestId)
+              .maybeSingle();
+          
+          if (requestData != null) {
+            final currentStatus = requestData['status'] as String?;
+            final assignedMechanicId = requestData['assigned_mechanic_id'] as String?;
+            
+            print('📋 Request status: $currentStatus, Assigned to: $assignedMechanicId');
+            
+            // If this mechanic is ALREADY ASSIGNED, cancel the entire request
+            if (assignedMechanicId == mechanicId && 
+                (currentStatus == 'assigned' || currentStatus == 'accepted' || currentStatus == 'in_progress')) {
+              print('🚫 MECHANIC DECLINING ASSIGNED JOB - CANCELLING REQUEST');
+              
+              await _supabase.from('service_requests').update({
+                'status': 'cancelled',
+                'rejection_reason': 'Mechanic declined assigned job',
+                'rejected_at': DateTime.now().toIso8601String(),
+                'assigned_mechanic_id': null, // Unassign mechanic
+              }).eq('id', requestId);
+              
+              print('✅ Request cancelled for customer');
+            }
+          }
+          
+          // Apply penalty AFTER checking status
+          final penaltyResult = await MechanicPenaltyService.instance.handleMechanicDecline(
+            mechanicId: mechanicId,
+            requestId: requestId,
+            declineReason: 'Mechanic declined request',
+          );
+          
+          final isBanned = penaltyResult['is_banned'] ?? false;
+          if (isBanned) {
+            print('🚫 MECHANIC BANNED FOR 24 HOURS due to 3+ declines');
+          }
+        } catch (e) {
+          print('⚠️ Error handling decline: $e');
+          // Continue with rejection even if this fails
+        }
+      }
 
       // Handle location-based requests differently
       if (isLocationBased || routingId == null) {
